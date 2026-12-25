@@ -1,5 +1,5 @@
 // 再生中の曲を Windows のメディア情報（SMTC）から読む。
-// 今は 2 秒ごとに読み、曲が変わったら OBS のログに出すだけ。
+// 2 秒ごとに読み、曲かジャケットが変わったら state を差し替える。
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -43,7 +43,6 @@ static std::string utf8(winrt::hstring const &w)
 static void loop()
 {
 	winrt::init_apartment();
-	std::string last;
 	GlobalSystemMediaTransportControlsSessionManager mgr{nullptr};
 	for (; running; std::this_thread::sleep_for(std::chrono::seconds(2))) {
 		// 失敗はこの回だけ飛ばして、次の回にやり直す（曲を読んでいる最中にブラウザを閉じたときなど）
@@ -58,21 +57,20 @@ static void loop()
 				n.artist = utf8(p.Artist());
 				n.playing = s.GetPlaybackInfo().PlaybackStatus() ==
 					    GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-			}
-			std::string now = n.playing ? n.title + " / " + n.artist : "(再生なし)";
-			if (now == last)
-				continue;
-			// ponytail: ジャケットは曲名が変わったときに1回だけ読む。後から差し替わるアプリでは古いままになる
-			if (auto s = mgr.GetCurrentSession(); s && n.playing) {
-				if (auto t = s.TryGetMediaPropertiesAsync().get().Thumbnail()) {
+				// ジャケットは曲名より遅れて差し替わることがあるので、曲名が同じでも毎回読む
+				if (auto t = p.Thumbnail(); t && n.playing) {
 					auto st = t.OpenReadAsync().get();
 					Buffer buf((uint32_t)st.Size());
 					auto r = st.ReadAsync(buf, buf.Capacity(), InputStreamOptions::None).get();
 					n.thumb.assign(r.data(), r.data() + r.Length());
 				}
 			}
-			obs_log(LOG_INFO, "now playing: %s", now.c_str());
-			last = now;
+			// state を書くのはこのスレッドだけなので、読むだけならロックは要らない
+			if (state.version && n.playing == state.playing &&
+			    (!n.playing || (n.title == state.title && n.artist == state.artist && n.thumb == state.thumb)))
+				continue;
+			obs_log(LOG_INFO, "now playing: %s (ジャケット %zu バイト)",
+				n.playing ? (n.title + " / " + n.artist).c_str() : "(再生なし)", n.thumb.size());
 			std::lock_guard<std::mutex> g(mu);
 			n.version = state.version + 1;
 			state = n;
